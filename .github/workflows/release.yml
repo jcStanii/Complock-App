@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the version in Cargo.toml from main
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / ${{ matrix.copy }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        copy: [first, second]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version"
+            exit 1
+          fi
+      - name: Check formatting
+        if: matrix.copy == 'first'
+        run: cargo fmt --check
+      - name: Build and verify the bundled pack
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+          TZ: UTC
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(cat assets/release-epoch.txt)"
+          root="$GITHUB_WORKSPACE"
+          registry="${CARGO_HOME:-$HOME/.cargo}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            root="$(cygpath -aw "$root")"
+            registry="$(cygpath -aw "$registry")"
+          fi
+          flags=("--remap-path-prefix=$root=/src/complock" "--remap-path-prefix=$registry=/cargo")
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            flags+=("--remap-path-prefix=$(cygpath -am "$root")=/src/complock" "--remap-path-prefix=$(cygpath -am "$registry")=/cargo")
+          fi
+          export CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; echo "${flags[*]}")"
+          cargo build --locked --release
+          mkdir artifacts
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/complock.exe artifacts/CompLock.exe
+            artifacts/CompLock.exe --verify-feed assets/pack-data.json assets/pack-data.json.sig
+          else
+            target/release/complock --verify-feed assets/pack-data.json assets/pack-data.json.sig
+            mkdir CompLock
+            cp target/release/complock LICENSE CompLock/
+            cp assets/fonts/LICENSE.txt CompLock/Selawik-LICENSE.txt
+            metadata=(--format=ustar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner)
+            tar "${metadata[@]}" --mode=755 -cf release.tar CompLock/complock
+            tar "${metadata[@]}" --mode=644 -rf release.tar CompLock/LICENSE CompLock/Selawik-LICENSE.txt
+            gzip -n -9 -c release.tar > artifacts/CompLock-linux-x86_64.tar.gz
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-${{ matrix.os }}-${{ matrix.copy }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 3
+
+  verify:
+    name: Compare independent builds
+    needs: build
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: build-*
+          path: builds
+      - name: Compare packages and write checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for os in ubuntu-24.04 windows-2025; do
+            asset=CompLock-linux-x86_64.tar.gz
+            if [[ "$os" == windows-* ]]; then asset=CompLock.exe; fi
+            cmp "builds/build-$os-first/$asset" "builds/build-$os-second/$asset"
+            cp "builds/build-$os-first/$asset" dist/
+          done
+          cd dist
+          tar -xzf CompLock-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/CompLock/complock" --verify-feed ../assets/pack-data.json ../assets/pack-data.json.sig
+          sha256sum -b CompLock-linux-x86_64.tar.gz CompLock.exe > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: verify
+    if: github.event_name == 'push' || (github.ref == 'refs/heads/main' && inputs.publish)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-release
+          path: dist
+      - name: Publish Windows, Linux and checksums
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS.txt
+          if [[ "$GITHUB_REF_TYPE" == branch ]] && ! gh api --silent "repos/$GH_REPO/git/ref/tags/$TAG" 2>/dev/null; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          fi
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          cat > notes.md <<'EOF'
+          Install and update the [CompLock pack](https://deadlockconfig.com/) for Deadlock.
+
+          - **Windows** — Download and run `CompLock.exe`. This build is unsigned.
+          - **Linux (x86-64)** — Extract `CompLock-linux-x86_64.tar.gz` and run `./complock` inside the extracted folder.
+
+          Close Deadlock, check **Game folder**, choose your options and click **Install**.
+          The SHA-256 hashes for both downloads are in `SHA256SUMS.txt`.
+          EOF
+          gh release create "$TAG" --verify-tag --title "CompLock $TAG" --notes-file notes.md \
+            CompLock.exe CompLock-linux-x86_64.tar.gz SHA256SUMS.txt

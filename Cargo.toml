@@ -1,0 +1,39 @@
+[package]
+name = "complock"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "CompLock pack installer and updater for Deadlock"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22.1"
+ring = "0.17.14"
+crc32fast = "1"
+dirs = "6"
+eframe = { version = "0.34.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+open = "5"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Console"] }
+
+[build-dependencies]
+time = { version = "0.3", features = ["formatting", "macros"] }
+winresource = "0.1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+codegen-units = 16
