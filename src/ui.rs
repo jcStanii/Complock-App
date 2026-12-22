@@ -117,6 +117,99 @@ fn bytes(n: u64) -> String {
     }
 }
 
+const STOCK: f32 = 16. / 9.;
+// The bundled frame was captured at this r_aspectratio; narrower views are its centre crop.
+const FOV_IMAGE_ASPECT: f32 = 2.6;
+
+fn aspect(v: &str) -> f32 {
+    v.parse().ok().filter(|n| *n > 0.).unwrap_or(STOCK)
+}
+// Horizontal FOV: Deadlock's 90° camera is defined for 4:3, so half its tangent is 0.75 × the aspect.
+fn degrees(v: &str) -> i32 {
+    (2. * (0.75 * aspect(v)).atan()).to_degrees().round() as i32
+}
+fn nearest(x: f32, from: f32, to: f32, last: usize) -> usize {
+    (((x - from) / (to - from)).clamp(0., 1.) * last as f32).round() as usize
+}
+fn fov_image(ctx: &Context) -> TextureHandle {
+    let id = Id::new("fov-image");
+    if let Some(texture) = ctx.data(|d| d.get_temp(id)) {
+        return texture;
+    }
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../assets/fov-fight.webp"),
+        image::ImageFormat::WebP,
+    )
+    .expect("bundled FOV image")
+    .into_rgb8();
+    let texture = ctx.load_texture(
+        "fov",
+        ColorImage::from_rgb([image.width() as _, image.height() as _], &image),
+        TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
+}
+
+const CLIP_FPS: f64 = 15.;
+
+fn clip(item: &str, choice: &str) -> Option<&'static [u8]> {
+    Some(match (item, choice) {
+        ("hud", "vanilla") => include_bytes!("../assets/damage-vanilla.webp"),
+        ("hud", "cumulative") => include_bytes!("../assets/damage-cumulative.webp"),
+        ("hud", "hidden") => include_bytes!("../assets/damage-hidden.webp"),
+        _ => return None,
+    })
+}
+// Decodes one frame at a time into a single texture, so a clip never sits in memory as a whole.
+struct Clip {
+    data: &'static [u8],
+    frames: image::Frames<'static>,
+    texture: TextureHandle,
+    due: f64,
+}
+thread_local! {
+    static CLIP: std::cell::RefCell<Option<Clip>> = const { std::cell::RefCell::new(None) };
+}
+fn clip_frames(data: &'static [u8]) -> image::Frames<'static> {
+    use image::AnimationDecoder;
+    image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(data))
+        .expect("bundled clip")
+        .into_frames()
+}
+fn clip_image(frames: &mut image::Frames<'static>) -> Option<ColorImage> {
+    let image = frames.next()?.expect("bundled clip frame").into_buffer();
+    Some(ColorImage::from_rgba_unmultiplied(
+        [image.width() as _, image.height() as _],
+        &image,
+    ))
+}
+fn clip_texture(ctx: &Context, data: &'static [u8], time: f64) -> TextureId {
+    CLIP.with_borrow_mut(|slot| {
+        if slot.as_ref().is_none_or(|c| !std::ptr::eq(c.data, data)) {
+            let mut frames = clip_frames(data);
+            let first = clip_image(&mut frames).expect("bundled clip frame");
+            *slot = Some(Clip {
+                data,
+                frames,
+                texture: ctx.load_texture("clip", first, TextureOptions::LINEAR),
+                due: time + 1. / CLIP_FPS,
+            });
+        }
+        let clip = slot.as_mut().unwrap();
+        if time >= clip.due {
+            let next = clip_image(&mut clip.frames).or_else(|| {
+                clip.frames = clip_frames(data);
+                clip_image(&mut clip.frames)
+            });
+            clip.texture
+                .set(next.expect("bundled clip frame"), TextureOptions::LINEAR);
+            clip.due = time + 1. / CLIP_FPS;
+        }
+        clip.texture.id()
+    })
+}
+
 struct Canvas<'a> {
     ui: &'a Ui,
     p: Painter,
@@ -169,19 +262,81 @@ impl Canvas<'_> {
             _ => 17.,
         } + 4.
     }
-    fn hot(&mut self, r: Rect, a: Action) {
+    fn hot(&mut self, r: Rect, a: Action) -> bool {
         self.next += 1;
         let r = r.intersect(self.p.clip_rect());
-        if self.active
-            && r.is_positive()
-            && self
-                .ui
-                .interact(r, Id::new(("control", self.next)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-        {
+        if !self.active || !r.is_positive() {
+            return false;
+        }
+        let response = self
+            .ui
+            .interact(r, Id::new(("control", self.next)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if response.clicked() {
             self.action = Some(a);
         }
+        response.hovered() || response.has_focus()
+    }
+    fn how(&self, x: f32, y: f32, w: f32, item: &Item) -> f32 {
+        let id = Id::new(("how", &item.id));
+        let mut open = self.ui.data(|d| d.get_temp(id)).unwrap_or(false);
+        let label = "How it works";
+        let r = rect(x - 4., y - 1., self.width(label, Small) + 24., 20.);
+        let hit = r.intersect(self.p.clip_rect());
+        let mut color = MUTED;
+        if self.active && hit.is_positive() {
+            let response = self
+                .ui
+                .interact(hit, id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if response.clicked() {
+                open = !open;
+                self.ui.data_mut(|d| d.insert_temp(id, open));
+            }
+            if response.hovered() || response.has_focus() {
+                color = FG;
+            }
+        }
+        self.text(x, y + 1., label, Small, color);
+        let m = pos2(r.right() - 9., y + 9.);
+        let dy = if open { -2. } else { 2. };
+        self.p.add(Shape::line(
+            vec![m + vec2(-4., -dy), m + vec2(0., dy), m + vec2(4., -dy)],
+            Stroke::new(1.5_f32, color),
+        ));
+        if open {
+            22. + self.wrap(x, y + 20., w, &item.how, Small, MUTED)
+        } else {
+            20.
+        }
+    }
+    fn preview(&self, button: Rect, data: &'static [u8]) {
+        let ctx = self.ui.ctx();
+        let texture = clip_texture(ctx, data, self.ui.input(|i| i.time));
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(1. / CLIP_FPS));
+
+        let screen = self.ui.max_rect().shrink(8.);
+        let size = vec2(328., 188.);
+        let x = button.left().min(screen.right() - size.x);
+        let below = button.bottom() + 6.;
+        let y = if below + size.y <= screen.bottom() {
+            below
+        } else {
+            button.top() - 6. - size.y
+        };
+        let r = Rect::from_min_size(pos2(x, y), size);
+        let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("clip")));
+        p.rect(
+            r,
+            8,
+            PANEL2,
+            Stroke::new(1_f32, LINE_ON),
+            StrokeKind::Inside,
+        );
+        p.add(
+            epaint::RectShape::filled(r.shrink(4.), 5, Color::WHITE)
+                .with_texture(texture, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.))),
+        );
     }
     fn link(&mut self, r: Rect, url: String) {
         self.next += 1;
@@ -278,6 +433,7 @@ impl Canvas<'_> {
             cx += self.text(x, y + 8., &item.choice_label.to_uppercase(), Caps, MUTED) + 12.;
         }
         let start = cx;
+        let mut previewing = false;
         for c in &item.choice {
             let pw = self.width(&c.title, Body) + 24.;
             if cx + pw > right && cx > start {
@@ -293,8 +449,16 @@ impl Canvas<'_> {
                 if selected { GOLD } else { LINE },
             );
             self.center(r, &c.title, Body, if selected { FG } else { MUTED });
-            self.hot(r, Action::Choose(item.id.clone(), c.id.clone()));
+            if self.hot(r, Action::Choose(item.id.clone(), c.id.clone()))
+                && let Some(data) = clip(&item.id, &c.id)
+            {
+                self.preview(r, data);
+                previewing = true;
+            }
             cx += pw + 8.;
+        }
+        if !previewing && item.choice.iter().any(|c| clip(&item.id, &c.id).is_some()) {
+            CLIP.take();
         }
         y += 32.;
         if let Some(c) = chosen
@@ -304,38 +468,146 @@ impl Canvas<'_> {
         }
         y
     }
-    fn fov(&mut self, x: f32, y: f32, f: &pack::Fov, s: &Selection) {
-        let start = x + self.text(x, y + 8., "FIELD OF VIEW", Caps, MUTED) + 12.;
+    fn fov(&mut self, x: f32, y: f32, right: f32, f: &pack::Fov, s: &Selection) -> f32 {
+        let right = right.min(x + 720.);
+        self.text(x, y + 6., "FIELD OF VIEW", Caps, MUTED);
         let values = f.values();
+        let last = values.len() - 1;
         let v = s.fov.as_ref().unwrap_or(&f.default);
         let i = values.iter().position(|n| n == v).unwrap_or(0);
-        for (left, rx, index) in [
-            (true, start, i.checked_sub(1)),
-            (false, start + 192., Some(i + 1)),
-        ] {
-            let r = rect(rx, y, 31., 29.);
-            self.panel(r, 6, Color::TRANSPARENT, LINE);
-            let next = index.and_then(|i| values.get(i));
-            let dx = if left { 3. } else { -3. };
-            let m = r.center();
-            self.p.add(Shape::line(
-                vec![m + vec2(dx, -6.), m - vec2(dx, 0.), m + vec2(dx, 6.)],
-                Stroke::new(2_f32, if next.is_some() { FG } else { LINE }),
-            ));
-            if let Some(n) = next {
-                self.hot(r, Action::Fov((n != &f.default).then(|| n.clone())));
+
+        let pad = 12.;
+        let top = y + 28.;
+        let inner = right - x - 2. * pad;
+        let view_w = ((inner - 18.) * 0.6).round();
+        let view = rect(x + pad, top + pad, view_w, (view_w * 9. / 16.).round());
+        let frame = rect(x, top, right - x, view.height() + 2. * pad);
+        self.panel(frame, 8, BG, LINE);
+
+        let shown = (aspect(v) / FOV_IMAGE_ASPECT).min(1.);
+        self.p.image(
+            fov_image(self.ui.ctx()).id(),
+            view,
+            Rect::from_center_size(pos2(0.5, 0.5), Vec2::splat(shown)),
+            Color::WHITE,
+        );
+        self.p
+            .rect_stroke(view, 0, Stroke::new(1_f32, LINE_ON), StrokeKind::Inside);
+        if v != "0" {
+            let stock = Rect::from_center_size(view.center(), view.size() * (STOCK / aspect(v)));
+            let corners = [
+                stock.left_top(),
+                stock.right_top(),
+                stock.right_bottom(),
+                stock.left_bottom(),
+                stock.left_top(),
+            ];
+            self.p
+                .extend(Shape::dashed_line(&corners, Stroke::new(1_f32, FG), 5., 4.));
+            let tag = Rect::from_min_size(
+                stock.left_top(),
+                vec2(self.width("Stock", Small) + 10., 17.),
+            );
+            self.p.rect_filled(tag, 0, BG);
+            self.center(tag, "Stock", Small, FG);
+        }
+
+        let sx = view.right() + 18.;
+        let sw = frame.right() - pad - sx;
+        let sy = view.center().y - 58.;
+        let n = self.text(sx, sy, &format!("{}°", degrees(v)), Title, FG);
+        let delta = if v == "0" {
+            "Stock on 16:9".into()
+        } else {
+            format!("+{}° over stock", degrees(v) - degrees("0"))
+        };
+        self.text(sx + n + 8., sy + 11., &delta, Small, MUTED);
+        self.text(sx, sy + 34., &format!("{} {v}", f.cvar), Small, MUTED);
+
+        let stop = |i: usize| sx + 6. + (sw - 12.) * i as f32 / last as f32;
+        let line = sy + 74.;
+        self.p
+            .rect_filled(rect(sx, line - 1., sw, 2.), 0, Color::from_gray(56));
+        self.p
+            .rect_filled(rect(sx, line - 1., stop(i) - sx, 2.), 0, GOLD);
+        let hit = rect(sx, line - 14., sw, 28.).intersect(self.p.clip_rect());
+        if self.active && hit.is_positive() {
+            let id = Id::new("fov");
+            let slider = self
+                .ui
+                .interact(hit, id, Sense::click_and_drag())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let mut next = i;
+            if (slider.clicked() || slider.dragged())
+                && let Some(p) = slider.interact_pointer_pos()
+            {
+                next = nearest(p.x, stop(0), stop(last), last);
+            }
+            if slider.has_focus() {
+                self.ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        id,
+                        EventFilter {
+                            horizontal_arrows: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                self.p.rect_stroke(
+                    Rect::from_center_size(pos2(stop(i), line), vec2(18., 26.)),
+                    6,
+                    Stroke::new(1_f32, FG),
+                    StrokeKind::Inside,
+                );
+                let (left, right) = self.ui.input(|input| {
+                    (
+                        input.key_pressed(Key::ArrowLeft),
+                        input.key_pressed(Key::ArrowRight),
+                    )
+                });
+                if left {
+                    next = i.saturating_sub(1);
+                } else if right {
+                    next = (i + 1).min(last);
+                }
+            }
+            if next != i {
+                self.pick_fov(f, &values[next]);
             }
         }
-        let r = rect(start + 36., y, 151., 29.);
-        self.panel(r, 6, PANEL2, LINE);
-        let label = if v == "0" {
-            "Stock (your screen’s)".into()
-        } else if v == &f.default {
-            format!("{v}  (CompLock's)")
-        } else {
-            v.clone()
-        };
-        self.center(r, &label, Body, FG);
+        self.p.rect_filled(
+            Rect::from_center_size(pos2(stop(i), line), vec2(12., 20.)),
+            4,
+            GOLD,
+        );
+
+        let ours = values.iter().position(|n| n == &f.default).unwrap_or(0);
+        for (index, label, anchor) in [
+            (0, "Stock", 0.),
+            (ours, "CompLock", 0.5),
+            (last, "Widest", 1.),
+        ] {
+            let at = stop(index);
+            self.p
+                .rect_filled(rect(at - 0.5, line + 13., 1., 4.), 0, MUTED);
+            let tw = self.width(label, Small);
+            let edge = [sx, at - tw / 2., sx + sw - tw][(anchor * 2.) as usize];
+            self.text(
+                edge,
+                line + 20.,
+                label,
+                Small,
+                if index == i { GOLD } else { MUTED },
+            );
+            self.hot(
+                rect(edge - 4., line + 15., tw + 8., 24.),
+                Action::Fov((values[index] != f.default).then(|| values[index].clone())),
+            );
+        }
+        frame.bottom()
+    }
+    fn pick_fov(&mut self, f: &pack::Fov, v: &str) {
+        self.action = Some(Action::Fov((v != f.default).then(|| v.to_owned())));
     }
 
     fn row(&mut self, view: &View, item: &Item, kind: Kind, at: Pos2, w: f32) -> f32 {
@@ -445,13 +717,15 @@ impl Canvas<'_> {
                 .unwrap_or(&item.warn);
             y += self.wrap(x, y, tw, warn, Small, WARN);
         }
+        if !item.how.is_empty() {
+            y += self.how(x, y, right - x, item);
+        }
         y = y.max(floor);
         if !item.choice.is_empty() {
             y = self.choices(x, y + 4., right, item, chosen);
         }
         if let Some(f) = &item.fov {
-            self.fov(x, y + 4., f, s);
-            y += 34.;
+            y = self.fov(x, y, right, f, s) + 4.;
         }
         if !item.toggles.is_empty() {
             self.text(

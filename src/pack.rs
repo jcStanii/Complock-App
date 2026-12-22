@@ -42,6 +42,7 @@ pub struct Item {
     pub id: String,
     pub title: String,
     pub text: String,
+    pub how: String,
     pub by: String,
     pub warn: String,
     pub group: String,
@@ -79,7 +80,7 @@ pub struct Update {
 #[derive(Deserialize, Debug)]
 pub struct Fov {
     pub default: String,
-    cvar: String,
+    pub cvar: String,
     from: f64,
     to: f64,
     by: f64,
