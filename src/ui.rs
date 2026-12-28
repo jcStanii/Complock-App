@@ -1,6 +1,6 @@
 use crate::{
     app::{Action, App},
-    install::{Plan, Row},
+    install::{self, Plan, Row},
     pack::{self, Item, Pack, SITE, Selection},
     steam,
 };
@@ -407,16 +407,27 @@ impl Canvas<'_> {
         y += 23.;
         let mut floor = y;
         let mut tw = right - x;
+        let repairable = view.plan.is_some_and(|p| p.repairs.contains(&item.id));
         match view.plan.and_then(|p| p.rows.get(&item.id)) {
-            Some(Row::Installed) => {
-                let width = self.width("Installed", Small);
-                self.text(right - width, y + 2., "Installed", Small, GREEN);
+            Some(state) if *state == Row::Installed || (*state == Row::Changed && !repairable) => {
+                let (label, color) = if *state == Row::Installed {
+                    ("Installed", GREEN)
+                } else {
+                    ("Changed", WARN)
+                };
+                let width = self.width(label, Small);
+                self.text(right - width, y + 2., label, Small, color);
                 tw -= width + 14.;
             }
-            Some(Row::Update) => {
+            Some(state) => {
+                let label = if *state == Row::Changed {
+                    "Repair"
+                } else {
+                    "Update"
+                };
                 let r = rect(right - 84., y + 1., 84., 26.);
                 self.p.rect_filled(r, 6, GOLD);
-                self.center(r, "Update", Button, INK);
+                self.center(r, label, Button, INK);
                 self.hot(r, Action::Update(item.id.clone()));
                 tw -= 98.;
                 floor = r.bottom() + 4.;
@@ -616,6 +627,16 @@ fn status(app: &App) -> (String, Color, &'static str, bool) {
             again,
         );
     };
+    if p.changed {
+        let (label, can) = if !p.current() {
+            ("Apply", true)
+        } else if !p.repairs.is_empty() {
+            ("Repair", true)
+        } else {
+            ("Installed", false)
+        };
+        return (install::CHANGED.into(), WARN, label, can);
+    }
     if p.current() {
         return ("Up to date.".into(), GREEN, "Up to date", false);
     }
@@ -676,13 +697,17 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
         c.p.rect_filled(rect(0., y, w * fraction, 3.), 0, GOLD);
     }
     let (mut text, mut color, label, can) = status(app);
+    let changed = app.plan.as_ref().is_some_and(|p| p.changed);
     if let Some(error) = &app.check_error {
         text = error.clone();
         color = WARN;
-    } else if let Some((s, error)) = &app.note {
+    } else if let Some((s, error)) = &app.note
+        && (*error || !changed)
+    {
         text = s.clone();
         color = if *error { WARN } else { GREEN };
     } else if !app.busy
+        && !changed
         && let Some(warning) = &app.feed_warning
     {
         text = warning.clone();

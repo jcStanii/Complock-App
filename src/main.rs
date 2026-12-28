@@ -117,9 +117,15 @@ fn cli(args: &[String]) -> Result<()> {
         loaded.source,
         p.encode(&s),
         plan.installed,
-        plan.current(),
+        plan.current() && !plan.changed,
         plan.bytes
     );
+    if plan.changed {
+        eprintln!("{}", install::CHANGED);
+        for row in &plan.repairs {
+            eprintln!("Run --update GAME_FOLDER {row} to repair {row}.");
+        }
+    }
     for change in &plan.changes {
         println!("  {}", change.path.display());
     }

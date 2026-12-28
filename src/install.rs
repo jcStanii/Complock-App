@@ -15,6 +15,7 @@ use std::{
 mod slots;
 
 const STATE_VERSION: u32 = 6;
+pub const CHANGED: &str = "Configs were changed outside CompLock.";
 
 #[derive(Serialize, Deserialize, Default, Debug)]
 #[serde(default)]
@@ -154,6 +155,7 @@ fn mods_txt(r: &Resolved, code: &str, layout: &slots::Layout, include_settings: 
 pub enum Row {
     Installed,
     Update,
+    Changed,
 }
 
 #[derive(Default)]
@@ -161,6 +163,8 @@ pub struct Plan {
     pub rows: BTreeMap<String, Row>,
     pub installed: bool,
     pub pending: bool,
+    pub changed: bool,
+    pub repairs: Vec<String>,
     pub bytes: u64,
     pub changes: Vec<Change>,
     pub preserved: Vec<String>,
@@ -231,6 +235,14 @@ impl Plan {
             );
         }
         Ok(())
+    }
+
+    fn outside(&mut self, row: &str, repairable: bool) {
+        self.changed = true;
+        self.rows.insert(row.into(), Row::Changed);
+        if repairable {
+            self.repairs.push(row.into());
+        }
     }
 
     fn observe(&mut self, path: &Path) -> Result<Option<Stamp>> {
@@ -348,12 +360,17 @@ pub fn plan(
     let current = fs::read_to_string(&gi)?;
 
     let lower = current.to_ascii_lowercase();
-    let external = lower.contains("// grimoire-perf")
-        || lower.contains("// dmm-perf")
-        || st
-            .gameinfo
-            .as_ref()
-            .is_some_and(|last| !last.applied.matches(&Stamp::bytes(current.as_bytes())));
+    let foreign = lower.contains("// grimoire-perf") || lower.contains("// dmm-perf");
+    let edited = st
+        .gameinfo
+        .as_ref()
+        .is_some_and(|last| !last.applied.matches(&Stamp::bytes(current.as_bytes())))
+        && !config::gameinfo(&pack.gameinfo, &r, &current).is_ok_and(|want| want == current);
+    let repair = edited && !foreign && only == Some("gameinfo");
+    let external = foreign || (edited && !repair);
+    if plan.installed && external {
+        plan.outside("gameinfo", !foreign);
+    }
     let active = if selected("gameinfo") && !external {
         let want = config::gameinfo(&pack.gameinfo, &r, &current)?;
         if current == want {
@@ -370,6 +387,7 @@ pub fn plan(
         files::directory(&cit.join("cfg"))?;
         let mut seen = false;
         let mut changed = false;
+        let mut outside = false;
         for path in steam::videos(roots, cit, config::user_video(&active))? {
             if !regular(&path)? {
                 continue;
@@ -384,16 +402,29 @@ pub fn plan(
             let text = fs::read_to_string(&path).with_context(video_error)?;
             let low = config::video(&text).with_context(video_error)?;
             seen = true;
-            changed |= text != low;
             let key = path
                 .to_str()
                 .context("Steam path is not valid UTF-8")?
                 .to_owned();
+            if text != low
+                && only.is_none()
+                && st.video == Some(true)
+                && !st
+                    .videos
+                    .get(&key)
+                    .is_some_and(|last| last.applied.matches(&Stamp::bytes(text.as_bytes())))
+            {
+                outside = true;
+                continue;
+            }
+            changed |= text != low;
             if let Some(record) = plan.settings(&path, &text, &low, st.videos.remove(&key))? {
                 st.videos.insert(key, record);
             }
         }
-        if seen && !changed {
+        if outside {
+            plan.outside("video", true);
+        } else if seen && !changed {
             plan.rows.insert("video".into(), Row::Installed);
         } else if changed && st.video == Some(true) {
             plan.rows.insert("video".into(), Row::Update);
@@ -404,7 +435,8 @@ pub fn plan(
         st.pack = code;
         st.video = Some(s.video);
     }
-    if only.is_none() || relocated {
+    let idle = plan.changed && !plan.pending && plan.changes.is_empty();
+    if (only.is_none() && !idle) || relocated || repair {
         let mods = dir.join("mods.txt");
         let before = plan.observe(&mods)?;
         if before.is_none() || before == st.mods {

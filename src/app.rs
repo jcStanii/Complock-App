@@ -284,7 +284,7 @@ impl App {
             }
         }
     }
-    fn run(&mut self, ctx: &Context, remove: bool, only: Option<String>) {
+    fn run(&mut self, ctx: &Context, remove: bool, rows: Vec<String>) {
         let Some(cit) = self.cit.clone() else {
             return;
         };
@@ -303,19 +303,26 @@ impl App {
         self.progress.store(0, Ordering::Relaxed);
         let progress = self.progress.clone();
         let work = move || -> Result<Outcome> {
+            if !rows.is_empty() {
+                let pack = pack.as_deref().context("Refresh the pack first")?;
+                for (i, row) in rows.iter().enumerate() {
+                    let selection = install::installed(pack, &cit)?;
+                    let plan = install::plan(pack, &cit, &selection, Some(row), &steam::roots())?;
+                    ensure!(
+                        i > 0
+                            || preview
+                                .as_ref()
+                                .is_some_and(|p| p.state_stamp(&cit) == plan.state_stamp(&cit)),
+                        "Saved selection changed. Check for updates again."
+                    );
+                    files::execute(&cit, Some(pack), &plan, |n| {
+                        progress.store(n, Ordering::Relaxed)
+                    })?;
+                }
+                return Ok(Outcome::Row("Updated. Start Deadlock.".into()));
+            }
             let plan = if remove {
                 install::removal(&cit, &steam::roots())?
-            } else if let Some(row) = &only {
-                let pack = pack.as_deref().context("Refresh the pack first")?;
-                let selection = install::installed(pack, &cit)?;
-                let plan = install::plan(pack, &cit, &selection, Some(row), &steam::roots())?;
-                ensure!(
-                    preview
-                        .as_ref()
-                        .is_some_and(|p| p.state_stamp(&cit) == plan.state_stamp(&cit)),
-                    "Saved selection changed. Check for updates again."
-                );
-                plan
             } else {
                 preview.context("Check the game folder again")?
             };
@@ -336,8 +343,6 @@ impl App {
             };
             Ok(if remove {
                 Outcome::Removed(msg)
-            } else if only.is_some() {
-                Outcome::Row(msg)
             } else {
                 Outcome::Applied(msg)
             })
@@ -394,7 +399,7 @@ impl App {
                 if confirm(
                     "Remove the pack’s files from the game folder?\n\nOther mods in addons are left alone.",
                 ) {
-                    self.run(ctx, true, None);
+                    self.run(ctx, true, vec![]);
                 }
             }
             Action::Main => {
@@ -405,10 +410,15 @@ impl App {
                 } else if self.plan.is_none() {
                     self.check(ctx, false);
                 } else {
-                    self.run(ctx, false, None);
+                    let repairs = self
+                        .plan
+                        .as_ref()
+                        .filter(|p| p.current())
+                        .map_or_else(Vec::new, |p| p.repairs.clone());
+                    self.run(ctx, false, repairs);
                 }
             }
-            Action::Update(id) => self.run(ctx, false, Some(id)),
+            Action::Update(id) => self.run(ctx, false, vec![id]),
             other => {
                 let Some(pack) = &self.pack else {
                     return;
@@ -438,7 +448,7 @@ impl App {
 
     pub fn finish_removal_dialog(&mut self, ctx: &Context, accepted: bool) {
         if std::mem::take(&mut self.confirming_removal) && accepted && self.can_remove {
-            self.run(ctx, true, None);
+            self.run(ctx, true, vec![]);
         }
     }
 
